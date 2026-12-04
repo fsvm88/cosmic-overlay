@@ -952,7 +952,8 @@ function phase_source_archive() {
 
     # Extract source code (excludes .git automatically with git archive)
     log_info "[${pkg}] Extracting source code..."
-    if ! git archive \
+    # tar.umask is pinned: git archive derives file modes from it, and it is user-configurable.
+    if ! git -c tar.umask=0002 archive \
         --format=tar \
         --prefix="${pkg}-${BASE_VERSION}/" \
         "${commit_sha}" \
