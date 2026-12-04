@@ -1068,13 +1068,14 @@ function phase_source_archive() {
     push_d "${work_dir}"
 
     # Reproducible: fixed mtime, sorted entries, no owner info. File modes are
-    # normalised by the script-wide umask 022 (see top of script). zstd output is
+    # normalised by --mode (tar -x applies the umask only for non-root, so root and non-root builders would otherwise differ). zstd output is
     # independent of -T thread count, so -T0 is safe.
     if ! tar \
         --exclude='.git' \
         --sort=name \
         --owner=0 --group=0 --numeric-owner \
         --mtime="@${source_epoch}" \
+        --mode='u+rwX,go=rX,go-w' \
         -cf - "${pkg}-${BASE_VERSION}" \
         | zstd --long=31 -17 -T0 -o "${archive_path}"; then
         error_with_context \
