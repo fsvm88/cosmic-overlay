@@ -34,6 +34,9 @@ fi
 ORIGINAL_TAG=""
 GENTOO_VERSION=""
 REVISION_BUMP=""
+# GENTOO_VERSION without the -rN revision: names the release tag and the top-level
+# directory inside the archive (must equal ${P}, which never includes the revision).
+BASE_VERSION=""
 SINGLE_PACKAGE=""
 CREATE_PACKAGE=""
 DESCRIPTION_ARG=""
@@ -951,7 +954,7 @@ function phase_source_archive() {
     log_info "[${pkg}] Extracting source code..."
     if ! git archive \
         --format=tar \
-        --prefix="${pkg}-${GENTOO_VERSION}/" \
+        --prefix="${pkg}-${BASE_VERSION}/" \
         "${commit_sha}" \
         | tar -xf - -C "${work_dir}"; then
         error_with_context \
@@ -967,7 +970,7 @@ function phase_source_archive() {
     # If the package has a justfile with an `xdgen` recipe, run it before vendoring.
     # xdgen generates desktop entries/appstream metadata (via its own cargo crate)
     # that must exist so its dependencies get picked up by cargo vendor below.
-    local pkg_work="${work_dir}/${pkg}-${GENTOO_VERSION}"
+    local pkg_work="${work_dir}/${pkg}-${BASE_VERSION}"
     if [[ -f "${pkg_work}/justfile" ]] && grep -q "^xdgen:" "${pkg_work}/justfile"; then
         log_info "[${pkg}] Running 'just xdgen'..."
         push_d "${pkg_work}"
@@ -1071,7 +1074,7 @@ function phase_source_archive() {
         --sort=name \
         --owner=0 --group=0 --numeric-owner \
         --mtime="@${source_epoch}" \
-        -cf - "${pkg}-${GENTOO_VERSION}" \
+        -cf - "${pkg}-${BASE_VERSION}" \
         | zstd --long=31 -17 -T0 -o "${archive_path}"; then
         error_with_context \
             "[${pkg}] Failed to create archive" \
@@ -1212,7 +1215,7 @@ function upload_and_verify() {
 
     # Upload with retry
     # NOTE: Capture exit code from retry_with_backoff (tee would return 0)
-    retry_with_backoff 3 gh release upload "${GENTOO_VERSION}" "${local_file}" \
+    retry_with_backoff 3 gh release upload "${BASE_VERSION}" "${local_file}" \
         --repo "$COSMIC_OVERLAY_REPO" --clobber 2>&1 | tee -a "${LOG_FILE}"
     local upload_exit=${PIPESTATUS[0]}
 
@@ -1220,7 +1223,7 @@ function upload_and_verify() {
         error_with_context \
             "Failed to upload ${filename}" \
             "gh release upload command failed" \
-            "Check: GitHub release exists (gh release view ${GENTOO_VERSION}), auth valid (gh auth status), network OK"
+            "Check: GitHub release exists (gh release view ${BASE_VERSION}), auth valid (gh auth status), network OK"
         return 1
     fi
 
@@ -1237,7 +1240,7 @@ function upload_and_verify() {
     track_temp "$verify_temp"
 
     # NOTE: Capture exit code from retry_with_backoff (tee would return 0)
-    retry_with_backoff 2 gh release download "${GENTOO_VERSION}" \
+    retry_with_backoff 2 gh release download "${BASE_VERSION}" \
         --repo "$COSMIC_OVERLAY_REPO" --pattern "${filename}" --dir "${verify_temp}" 2>&1 | tee -a "${LOG_FILE}"
     local download_exit=${PIPESTATUS[0]}
 
@@ -1255,7 +1258,7 @@ function upload_and_verify() {
         error_with_context \
             "Byte-for-byte verification FAILED for ${filename}" \
             "File on GitHub differs from local copy (data corruption or upload issue)" \
-            "Delete release and retry: gh release delete ${GENTOO_VERSION} --yes"
+            "Delete the asset and retry: gh release delete-asset ${BASE_VERSION} ${filename} --yes"
         # Clean up corrupted file from DISTDIR to prevent reuse
         rm -f "${local_file}"
         log_debug "Removed corrupted file from DISTDIR: ${filename}"
@@ -1299,7 +1302,7 @@ function phase_upload() {
         error_with_context \
             "[${pkg}] Failed to ensure GitHub release exists" \
             "GitHub release creation/verification failed" \
-            "Check: gh auth status, network OK, or create manually: gh release create ${GENTOO_VERSION}"
+            "Check: gh auth status, network OK, or create manually: gh release create ${BASE_VERSION}"
         return 1
     fi
 
@@ -1359,6 +1362,11 @@ function phase_bump() {
 
     # Copy and transform
     cp "${template_file}" "${ebuild_file}"
+
+    # Archives are named after ${PVR} so a revision bump (-rN) ships a new distfile
+    # and users re-fetch it; for revision 0 ${PVR} == ${PV}. They stay in the ${PV}
+    # release, and unpack to ${P}, so only the distfile name carries the revision.
+    sed -i 's|\${PN}-\${PV}\.full\.tar\.zst|${PN}-${PVR}.full.tar.zst|' "${ebuild_file}"
 
     # Update VERGEN variables if present
     if grep -q "VERGEN_GIT" "${ebuild_file}"; then
@@ -1760,11 +1768,11 @@ function ensure_github_release() {
     fi
 
     # Check if release exists, create if needed
-    if ! gh release view "${GENTOO_VERSION}" --repo "$COSMIC_OVERLAY_REPO" &>/dev/null; then
-        log_info "Creating GitHub release ${GENTOO_VERSION}..."
-        if ! gh release create "${GENTOO_VERSION}" \
+    if ! gh release view "${BASE_VERSION}" --repo "$COSMIC_OVERLAY_REPO" &>/dev/null; then
+        log_info "Creating GitHub release ${BASE_VERSION}..."
+        if ! gh release create "${BASE_VERSION}" \
             --repo "$COSMIC_OVERLAY_REPO" \
-            --title "${GENTOO_VERSION}" \
+            --title "${BASE_VERSION}" \
             --notes "Script-generated source and crates archives for COSMIC ${GENTOO_VERSION}"; then
             log_error "Failed to create GitHub release"
             return 1
@@ -2279,6 +2287,7 @@ function main() {
 
     local base_version=$(convert_version "${ORIGINAL_TAG}")
 
+    BASE_VERSION="${base_version}"
     if [[ -n "$REVISION_BUMP" ]]; then
         GENTOO_VERSION="${base_version}${REVISION_BUMP}"
     else
