@@ -1364,10 +1364,17 @@ function phase_bump() {
     # Copy and transform
     cp "${template_file}" "${ebuild_file}"
 
-    # Archives are named after ${PVR} so a revision bump (-rN) ships a new distfile
-    # and users re-fetch it; for revision 0 ${PVR} == ${PV}. They stay in the ${PV}
-    # release, and unpack to ${P}, so only the distfile name carries the revision.
-    sed -i 's|\${PN}-\${PV}\.full\.tar\.zst|${PN}-${PVR}.full.tar.zst|' "${ebuild_file}"
+    # The template is the newest existing ebuild, which may itself be a -rN using
+    # ${PVR}. Normalise explicitly so the convention never leaks into other versions:
+    #  - plain bump (no -rN): ${PV}, the default everywhere
+    #  - -rN bump: ${PVR}, because the archive was rebuilt and needs a new distfile
+    #    name so users re-fetch it. It stays in the ${PV} release and unpacks to ${P}.
+    # Ebuild-only revisions (same archive) are hand-written and keep ${PV}.
+    if [[ -n "${REVISION_BUMP}" ]]; then
+        sed -i 's|\${PN}-\${PV}\.full\.tar\.zst|${PN}-${PVR}.full.tar.zst|' "${ebuild_file}"
+    else
+        sed -i 's|\${PN}-\${PVR}\.full\.tar\.zst|${PN}-${PV}.full.tar.zst|' "${ebuild_file}"
+    fi
 
     # Update VERGEN variables if present
     if grep -q "VERGEN_GIT" "${ebuild_file}"; then
