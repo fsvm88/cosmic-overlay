@@ -565,6 +565,16 @@ function check_environment() {
         log_debug "Found: ${tool}"
     done
 
+    # The git-lfs binary alone is not enough: `git archive` only exports real LFS
+    # content if the smudge filter is configured (`git lfs install`). Otherwise the
+    # release tarballs silently contain ~130-byte pointer files (see 1.12.0).
+    if [[ -n "${GIT_LFS_SKIP_SMUDGE:-}" ]]; then
+        errorExit 2 "GIT_LFS_SKIP_SMUDGE is set: LFS files would be packaged as pointers. Unset it and retry"
+    fi
+    if [[ -z "$(git config --get filter.lfs.smudge)" ]]; then
+        errorExit 2 "git-lfs filter is not configured: tarballs would contain LFS pointer files. Run: git lfs install"
+    fi
+
     # Check GitHub CLI auth
     if ! gh auth status &>/dev/null; then
         error_with_context \
