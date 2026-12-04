@@ -42,6 +42,10 @@ This directory contains scripts for testing, validating, and managing the COSMIC
 
 # Add Gentoo revision bump (-r1, -r2, etc.)
 ./scripts/bump_and_qa_ebuild.sh epoch-1.0.0-beta.3 -r1
+# -rN rebuilds the archive (e.g. to fix its contents), so the ebuild fetches
+# ${PN}-${PVR}.full.tar.zst (new distfile name, uploaded to the ${PV} release).
+# A plain bump always uses ${PN}-${PV}.full.tar.zst, even when the template
+# ebuild was an -rN. Ebuild-only revisions are hand-written and keep ${PV}.
 
 # Force fresh run, ignore previous state
 ./scripts/bump_and_qa_ebuild.sh --no-resume epoch-1.0.0-beta.3

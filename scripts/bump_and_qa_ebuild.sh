@@ -5,6 +5,10 @@
 
 set -euo pipefail
 
+# Fixed umask so file modes in generated release archives don't depend on the host
+# (vendored crates are extracted with the process umask). Needed for reproducibility.
+umask 022
+
 # Get the parent folder, which is the overlay root
 __script_dir="$(dirname "$(dirname "$(realpath "$0")")")"
 __cosmic_de_dir="${__script_dir}/cosmic-base"
@@ -30,6 +34,9 @@ fi
 ORIGINAL_TAG=""
 GENTOO_VERSION=""
 REVISION_BUMP=""
+# GENTOO_VERSION without the -rN revision: names the release tag and the top-level
+# directory inside the archive (must equal ${P}, which never includes the revision).
+BASE_VERSION=""
 SINGLE_PACKAGE=""
 CREATE_PACKAGE=""
 DESCRIPTION_ARG=""
@@ -565,6 +572,16 @@ function check_environment() {
         log_debug "Found: ${tool}"
     done
 
+    # The git-lfs binary alone is not enough: `git archive` only exports real LFS
+    # content if the smudge filter is configured (`git lfs install`). Otherwise the
+    # release tarballs silently contain ~130-byte pointer files (see 1.12.0).
+    if [[ -n "${GIT_LFS_SKIP_SMUDGE:-}" ]]; then
+        errorExit 2 "GIT_LFS_SKIP_SMUDGE is set: LFS files would be packaged as pointers. Unset it and retry"
+    fi
+    if [[ -z "$(git config --get filter.lfs.smudge)" ]]; then
+        errorExit 2 "git-lfs filter is not configured: tarballs would contain LFS pointer files. Run: git lfs install"
+    fi
+
     # Check GitHub CLI auth
     if ! gh auth status &>/dev/null; then
         error_with_context \
@@ -926,11 +943,19 @@ function phase_source_archive() {
     commit_sha=$(git rev-parse HEAD)
     log_debug "[${pkg}] Creating archive from commit: ${commit_sha}"
 
+    # Single timestamp for every file in the archive: the upstream commit time.
+    # Derived from the source (not from "now"), so rebuilding the same tag gives
+    # the same bytes, and it matches the mtimes git archive gives tracked files.
+    local source_epoch
+    source_epoch=$(git log -1 --format=%ct "${commit_sha}")
+    log_debug "[${pkg}] Archive mtime (upstream commit time): ${source_epoch}"
+
     # Extract source code (excludes .git automatically with git archive)
     log_info "[${pkg}] Extracting source code..."
-    if ! git archive \
+    # tar.umask is pinned: git archive derives file modes from it, and it is user-configurable.
+    if ! git -c tar.umask=0002 archive \
         --format=tar \
-        --prefix="${pkg}-${GENTOO_VERSION}/" \
+        --prefix="${pkg}-${BASE_VERSION}/" \
         "${commit_sha}" \
         | tar -xf - -C "${work_dir}"; then
         error_with_context \
@@ -946,7 +971,7 @@ function phase_source_archive() {
     # If the package has a justfile with an `xdgen` recipe, run it before vendoring.
     # xdgen generates desktop entries/appstream metadata (via its own cargo crate)
     # that must exist so its dependencies get picked up by cargo vendor below.
-    local pkg_work="${work_dir}/${pkg}-${GENTOO_VERSION}"
+    local pkg_work="${work_dir}/${pkg}-${BASE_VERSION}"
     if [[ -f "${pkg_work}/justfile" ]] && grep -q "^xdgen:" "${pkg_work}/justfile"; then
         log_info "[${pkg}] Running 'just xdgen'..."
         push_d "${pkg_work}"
@@ -1042,9 +1067,16 @@ function phase_source_archive() {
     log_info "[${pkg}] Creating unified archive..."
     push_d "${work_dir}"
 
+    # Reproducible: fixed mtime, sorted entries, no owner info. File modes are
+    # normalised by --mode (tar -x applies the umask only for non-root, so root and non-root builders would otherwise differ). zstd output is
+    # independent of -T thread count, so -T0 is safe.
     if ! tar \
         --exclude='.git' \
-        -cf - "${pkg}-${GENTOO_VERSION}" \
+        --sort=name \
+        --owner=0 --group=0 --numeric-owner \
+        --mtime="@${source_epoch}" \
+        --mode='u+rwX,go=rX,go-w' \
+        -cf - "${pkg}-${BASE_VERSION}" \
         | zstd --long=31 -17 -T0 -o "${archive_path}"; then
         error_with_context \
             "[${pkg}] Failed to create archive" \
@@ -1185,7 +1217,7 @@ function upload_and_verify() {
 
     # Upload with retry
     # NOTE: Capture exit code from retry_with_backoff (tee would return 0)
-    retry_with_backoff 3 gh release upload "${GENTOO_VERSION}" "${local_file}" \
+    retry_with_backoff 3 gh release upload "${BASE_VERSION}" "${local_file}" \
         --repo "$COSMIC_OVERLAY_REPO" --clobber 2>&1 | tee -a "${LOG_FILE}"
     local upload_exit=${PIPESTATUS[0]}
 
@@ -1193,7 +1225,7 @@ function upload_and_verify() {
         error_with_context \
             "Failed to upload ${filename}" \
             "gh release upload command failed" \
-            "Check: GitHub release exists (gh release view ${GENTOO_VERSION}), auth valid (gh auth status), network OK"
+            "Check: GitHub release exists (gh release view ${BASE_VERSION}), auth valid (gh auth status), network OK"
         return 1
     fi
 
@@ -1210,7 +1242,7 @@ function upload_and_verify() {
     track_temp "$verify_temp"
 
     # NOTE: Capture exit code from retry_with_backoff (tee would return 0)
-    retry_with_backoff 2 gh release download "${GENTOO_VERSION}" \
+    retry_with_backoff 2 gh release download "${BASE_VERSION}" \
         --repo "$COSMIC_OVERLAY_REPO" --pattern "${filename}" --dir "${verify_temp}" 2>&1 | tee -a "${LOG_FILE}"
     local download_exit=${PIPESTATUS[0]}
 
@@ -1228,7 +1260,7 @@ function upload_and_verify() {
         error_with_context \
             "Byte-for-byte verification FAILED for ${filename}" \
             "File on GitHub differs from local copy (data corruption or upload issue)" \
-            "Delete release and retry: gh release delete ${GENTOO_VERSION} --yes"
+            "Delete the asset and retry: gh release delete-asset ${BASE_VERSION} ${filename} --yes"
         # Clean up corrupted file from DISTDIR to prevent reuse
         rm -f "${local_file}"
         log_debug "Removed corrupted file from DISTDIR: ${filename}"
@@ -1272,7 +1304,7 @@ function phase_upload() {
         error_with_context \
             "[${pkg}] Failed to ensure GitHub release exists" \
             "GitHub release creation/verification failed" \
-            "Check: gh auth status, network OK, or create manually: gh release create ${GENTOO_VERSION}"
+            "Check: gh auth status, network OK, or create manually: gh release create ${BASE_VERSION}"
         return 1
     fi
 
@@ -1332,6 +1364,18 @@ function phase_bump() {
 
     # Copy and transform
     cp "${template_file}" "${ebuild_file}"
+
+    # The template is the newest existing ebuild, which may itself be a -rN using
+    # ${PVR}. Normalise explicitly so the convention never leaks into other versions:
+    #  - plain bump (no -rN): ${PV}, the default everywhere
+    #  - -rN bump: ${PVR}, because the archive was rebuilt and needs a new distfile
+    #    name so users re-fetch it. It stays in the ${PV} release and unpacks to ${P}.
+    # Ebuild-only revisions (same archive) are hand-written and keep ${PV}.
+    if [[ -n "${REVISION_BUMP}" ]]; then
+        sed -i 's|\${PN}-\${PV}\.full\.tar\.zst|${PN}-${PVR}.full.tar.zst|' "${ebuild_file}"
+    else
+        sed -i 's|\${PN}-\${PVR}\.full\.tar\.zst|${PN}-${PV}.full.tar.zst|' "${ebuild_file}"
+    fi
 
     # Update VERGEN variables if present
     if grep -q "VERGEN_GIT" "${ebuild_file}"; then
@@ -1733,11 +1777,11 @@ function ensure_github_release() {
     fi
 
     # Check if release exists, create if needed
-    if ! gh release view "${GENTOO_VERSION}" --repo "$COSMIC_OVERLAY_REPO" &>/dev/null; then
-        log_info "Creating GitHub release ${GENTOO_VERSION}..."
-        if ! gh release create "${GENTOO_VERSION}" \
+    if ! gh release view "${BASE_VERSION}" --repo "$COSMIC_OVERLAY_REPO" &>/dev/null; then
+        log_info "Creating GitHub release ${BASE_VERSION}..."
+        if ! gh release create "${BASE_VERSION}" \
             --repo "$COSMIC_OVERLAY_REPO" \
-            --title "${GENTOO_VERSION}" \
+            --title "${BASE_VERSION}" \
             --notes "Script-generated source and crates archives for COSMIC ${GENTOO_VERSION}"; then
             log_error "Failed to create GitHub release"
             return 1
@@ -2252,6 +2296,7 @@ function main() {
 
     local base_version=$(convert_version "${ORIGINAL_TAG}")
 
+    BASE_VERSION="${base_version}"
     if [[ -n "$REVISION_BUMP" ]]; then
         GENTOO_VERSION="${base_version}${REVISION_BUMP}"
     else
