@@ -5,6 +5,10 @@
 
 set -euo pipefail
 
+# Fixed umask so file modes in generated release archives don't depend on the host
+# (vendored crates are extracted with the process umask). Needed for reproducibility.
+umask 022
+
 # Get the parent folder, which is the overlay root
 __script_dir="$(dirname "$(dirname "$(realpath "$0")")")"
 __cosmic_de_dir="${__script_dir}/cosmic-base"
@@ -936,6 +940,13 @@ function phase_source_archive() {
     commit_sha=$(git rev-parse HEAD)
     log_debug "[${pkg}] Creating archive from commit: ${commit_sha}"
 
+    # Single timestamp for every file in the archive: the upstream commit time.
+    # Derived from the source (not from "now"), so rebuilding the same tag gives
+    # the same bytes, and it matches the mtimes git archive gives tracked files.
+    local source_epoch
+    source_epoch=$(git log -1 --format=%ct "${commit_sha}")
+    log_debug "[${pkg}] Archive mtime (upstream commit time): ${source_epoch}"
+
     # Extract source code (excludes .git automatically with git archive)
     log_info "[${pkg}] Extracting source code..."
     if ! git archive \
@@ -1052,8 +1063,14 @@ function phase_source_archive() {
     log_info "[${pkg}] Creating unified archive..."
     push_d "${work_dir}"
 
+    # Reproducible: fixed mtime, sorted entries, no owner info. File modes are
+    # normalised by the script-wide umask 022 (see top of script). zstd output is
+    # independent of -T thread count, so -T0 is safe.
     if ! tar \
         --exclude='.git' \
+        --sort=name \
+        --owner=0 --group=0 --numeric-owner \
+        --mtime="@${source_epoch}" \
         -cf - "${pkg}-${GENTOO_VERSION}" \
         | zstd --long=31 -17 -T0 -o "${archive_path}"; then
         error_with_context \
